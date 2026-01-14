@@ -1,0 +1,594 @@
+---
+title: "Analyse du réseau de co-auteurs de la conférence EGC (2004–2018)"
+author: "Jucal IRANEZEREZA"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme:
+      version: 5
+      bootswatch: flatly
+    toc: true        # sommaire en haut
+    toc_float: false # désactive le sommaire flottant à droite
+    number_sections: true
+    highlight: tango
+  pdf_document:
+    toc: true
+  word_document:
+    toc: true
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE,warning=FALSE,message=FALSE)
+```
+
+
+
+```{r}
+#install.packages("tm")
+
+library(tm)
+
+#install.packages("XML")
+library(XML)
+#install.packages("slam")
+library(slam)
+#install.packages("NLP")
+library(NLP)
+#install.packages("SnowballC")
+library(SnowballC)
+```
+
+
+```{r}
+# Chargement des librairies utilisées dans tout le document
+library(readr)
+library(dplyr)
+library(stringr)
+library(igraph)
+library(ggplot2)
+library(cluster)
+library(factoextra)
+```
+
+
+
+
+
+
+***
+
+# Introduction
+
+La conférence EGC (Extraction et Gestion des Connaissances) rassemble chaque année la communauté francophone de la fouille de données et de la science des données. Sur la période 2004–2018, des centaines d’articles ont été publiés, impliquant un grand nombre de chercheurs et de collaborations.  
+
+Ce travail propose une **analyse du réseau de co‑auteurs** d’EGC afin de mieux comprendre la structure de cette communauté scientifique : taille du réseau, groupes de chercheurs qui publient ensemble et stabilité de ces groupes.
+
+***
+
+# Problématique et objectifs
+
+La question étudiée est la suivante :  
+
+Comment est structurée la communauté scientifique EGC entre 2004 et 2018 à partir du réseau de co‑publications, et quels sont les principaux groupes d’auteurs présentant des profils de collaboration similaires ?  
+
+Pour y répondre, les objectifs sont :  
+
+- Construire le **graphe de co‑auteurs** à partir des articles acceptés.
+
+- Définir pour chaque auteur un **profil de collaboration** basé sur ses co‑publications.  
+
+- Appliquer des méthodes de **clustering non supervisé** (k‑means et clustering hiérarchique) sur ces profils.
+
+- Séparer un **échantillon d’apprentissage** et un **échantillon de test** pour évaluer la qualité et la stabilité des clusters (indice de silhouette).
+
+***
+
+# Données et préparation
+
+## Description du jeu de données
+
+Le fichier `export_articles_EGC_2004_2018.csv` contient, pour chaque article accepté, l’année, le titre, le résumé, la liste des auteurs et les liens vers les PDF. Chaque ligne correspond à un article, et les champs sont séparés par des tabulations.
+
+```{r}
+# Lecture du fichier (adapter le chemin au besoin)
+csv_base <- read_delim(
+  "/Users/jucal/Downloads/datasets+enoncé-20260112/export_articles_EGC_2004_2018.csv",
+  delim = "\t",
+  locale = locale(encoding = "UTF-8")
+)
+
+# Dimensions et aperçu des données
+
+print(head(csv_base))
+
+
+print("Nombre d'observations et nombre de variables")
+dim(csv_base)
+
+```
+Avec 1269 articles acceptés (2004–2018).
+
+Les Variables importantes pour cette étude sont:
+
+- year (année de la conférence),
+
+- authors (liste des auteurs d’un article).
+
+
+## Construction de la liste des auteurs uniques
+
+
+```{r}
+df <- csv_base
+t_authors <- df$authors
+
+# Initialisation d'un vecteur pour stocker les auteurs uniques
+listeAuteur <- character()
+total <- 0
+
+# Boucle sur chaque article
+for (i in t_authors) {
+  # Découper la chaîne sur la virgule pour obtenir les auteurs de l'article
+  temp <- unlist(strsplit(i, ","))
+  # Nettoyage des espaces
+  temp <- trimws(temp)
+  
+  # Ajout des auteurs dans la liste s'ils ne sont pas déjà présents
+  for (j in temp) {
+    total <- total + 1
+    if (!(j %in% listeAuteur)) {
+      listeAuteur <- c(listeAuteur, j)
+    }
+  }
+}
+
+# Nombre total d'occurrences d'auteurs (compte avec répétitions)
+
+print("Nombre total d'occurrences d'auteurs")
+total
+# Nombre d'auteurs distincts
+taille <- length(listeAuteur)
+
+print("Nombre total d'occurrences d'auteurs")
+taille
+
+```
+
+
+- 3740 représente le nombre total de signatures d’auteurs sur l’ensemble des articles.
+
+- 2007 donne le nombre d’auteurs distincts ayant publié au moins un article à EGC sur la période étudiée.
+
+
+
+
+# Construction du réseau de co-auteurs
+
+## Matrice d’adjacence des co‑publications
+
+
+```{r}
+# Initialisation d'une matrice d'adjacence nulle (auteurs x auteurs)
+myMatrix <- matrix(0, nrow = taille, ncol = taille)
+rownames(myMatrix) <- listeAuteur
+colnames(myMatrix) <- listeAuteur
+
+# Remplissage de la matrice : pour chaque article, on incrémente les paires d'auteurs
+for (i in t_authors) {
+  temp <- unlist(strsplit(i, ","))
+  temp <- trimws(temp)
+  
+  # Pour chaque paire (j,k) d'auteurs de l'article, on ajoute 1
+  for (j in temp) {
+    for (k in temp) {
+      myMatrix[j, k] <- myMatrix[j, k] + 1
+    }
+  }
+}
+
+# Mise à zéro de la diagonale : pas de boucle auteur-auteur
+diag(myMatrix) <- 0
+
+# Vérification de la matrice pour quelques auteurs
+myMatrix[1:5, 1:5]
+
+
+```
+
+
+
+
+La cellule (i,j) de la matrice indique le nombre d’articles co‑publiés par les auteurs
+i et j.
+
+La diagonale est mise à 0 car on ne considère que les collaborations entre auteurs différents.
+
+
+
+## Création du graphe de co‑auteurs
+
+```{r}
+# Création du graphe non orienté et pondéré à partir de la matrice
+g <- graph_from_adjacency_matrix(
+  myMatrix,
+  mode = "undirected",
+  weighted = TRUE,
+  diag = FALSE
+)
+
+g
+```
+
+
+
+
+# Analyse globale du réseau
+
+## Statistiques de base du graphe
+
+```{r}
+# Nombre de sommets (auteurs) et d'arêtes (collaborations)
+nb_auteurs <- vcount(g)
+nb_collaborations <- ecount(g)
+
+print("Nombre d'auteurs")
+nb_auteurs
+
+print("Nombre de collaborations")
+nb_collaborations
+
+# Degré moyen : Nombre moyen de co-auteurs par auteur
+mean_degree <- mean(degree(g))
+
+print("Nombre moyen de co-auteurs par auteur")
+mean_degree
+
+# Composantes connexes
+
+comp <- components(g)
+nb_composantes <- comp$no
+taille_max_comp <- max(comp$csize)
+
+print("Nombre de composantes")
+nb_composantes
+
+print("Taille de maximale de composante")
+taille_max_comp
+```
+
+Le nombre de sommets correspond au nombre d’auteurs présents dans le graphe.
+
+Le nombre d’arêtes mesure le nombre de relations de co‑publication distinctes.
+
+La plus grande composante connexe illustre un sous‑ensemble de chercheurs très connectés, structurant le cœur de la communauté EGC.
+
+
+
+## Distribution des degrés
+
+```{r}
+deg <- degree(g)
+deg_df <- data.frame(degree = deg)
+
+ggplot(deg_df, aes(x = degree)) +
+  geom_histogram(binwidth = 1, fill = "steelblue", color = "white") +
+  labs(
+    title = "Distribution du degré des auteurs",
+    x = "Degré (nombre de co-auteurs distincts)",
+    y = "Nombre d'auteurs"
+  )
+
+
+```
+
+
+La distribution met en évidence la présence d’un grand nombre d’auteurs avec peu de co‑auteurs, et quelques auteurs très connectés.
+
+Ces auteurs très connectés peuvent être vus comme des noyaux de la communauté, jouant un rôle important dans la circulation des connaissances.
+
+
+## Auteurs les plus connectés
+
+```{r}
+# Top 10 auteurs par degré
+top10_deg <- sort(deg, decreasing = TRUE)[1:10]
+top10_deg
+
+```
+
+
+Les auteurs ayant le degré le plus élevé (comme par exemples: **Pascal Poncelet** et **Mathieu Roche**) sont des acteurs centraux du réseau, co‑publiant avec de nombreux collègues.
+
+Ils peuvent correspondre à des responsables de projets, encadrants de doctorants ou animateurs de thématiques spécifiques à EGC.
+
+
+# Construction des profils de collaboration
+
+## Réduction aux auteurs ayant au moins une collaboration
+
+
+```{r}
+# Suppression des auteurs totalement isolés (aucune co-publication dans la matrice)
+ligne_somme <- rowSums(myMatrix)
+myMatrix_red <- myMatrix[ligne_somme > 0, ligne_somme > 0]
+
+# Matrice des profils de collaboration
+X <- as.matrix(myMatrix_red)
+print("Dim Matrice des profils de collaboration")
+dim(X)
+```
+
+
+
+On se concentre désormais sur les auteurs qui ont au moins une co‑publication.
+
+Chaque ligne de X représente le profil de collaborations d’un auteur avec l’ensemble des autres auteurs.
+
+
+# Méthodologie de clustering
+
+## Séparation apprentissage / test
+
+Pour évaluer la stabilité des clusters, les auteurs sont divisés en deux échantillons:
+
+- Apprentissage (train) : pour construire les clusters.
+
+- Test : pour vérifier que la structure de clusters se généralise.
+
+
+
+```{r}
+set.seed(123)
+
+n <- nrow(X)
+indices <- 1:n
+
+# Echantillon: 70% pour l'apprentissage, 30% pour le test
+train_ind <- sample(indices, size = floor(0.7 * n), replace = FALSE)
+test_ind  <- setdiff(indices, train_ind)
+
+X_train <- X[train_ind, ]
+X_test  <- X[test_ind, ]
+
+print("Apprentissage (train)")
+dim(X_train)
+
+print("Test")
+dim(X_test)
+
+```
+
+
+
+## Réduction de dimension par ACP
+
+Les profils sont de grande dimension. On utilise une Analyse en Composantes Principales (ACP) pour projeter les auteurs dans un espace de dimension réduite avant le clustering.
+
+
+
+```{r}
+# Suppression des colonnes constantes dans X_train
+vars <- apply(X_train, 2, var, na.rm = TRUE)
+X_train_nzv <- X_train[, vars != 0]
+
+# ACP sur les profils de collaboration (jeu d'apprentissage)
+acp_train <- prcomp(X_train_nzv, scale. = TRUE)
+
+# On utilise les deux premières composantes principales pour le clustering
+acp_train_scores <- acp_train$x[, 1:2]
+
+head(acp_train_scores)
+
+
+```
+
+
+Les deux premières composantes capturent une grande partie de la variabilité des profils de collaboration.
+
+Elles fournissent une représentation bidimensionnelle facilitant le clustering et la visualisation.
+
+
+
+
+# Clustering k-means
+
+## Choix du nombre de clusters
+Le **nombre de clusters k** peut être choisi en s’appuyant sur des indices internes comme la silhouette ou *la méthode du coude**.
+
+
+```{r}
+set.seed(123)
+k <- 10
+
+# Clustering k-means sur les coordonnées ACP (jeu d'apprentissage)
+km_res <- kmeans(acp_train_scores, centers = k, nstart = 50)
+
+# Affectation des clusters pour les auteurs du train
+cluster_kmeans_train <- km_res$cluster
+table(cluster_kmeans_train)
+
+# Visualisation des clusters dans le plan ACP
+plot(
+  acp_train_scores,
+  col = cluster_kmeans_train,
+  pch = 19,
+  main = "Clusters k-means (jeu d'apprentissage, ACP 2D)",
+  xlab = "ACP1",
+  ylab = "ACP2"
+)
+points(km_res$centers, col = 1:k, pch = 8, cex = 2)
+
+```
+
+Les clusters k‑means pour **K=10** sont déséquilibrés, avec un cluster majoritaire (plus de la moitié des auteurs) et plusieurs clusters de taille intermédiaire ou faible.
+
+Ces groupes secondaires regroupent des profils de collaboration moins fréquents mais partagés par plusieurs auteurs, et non plus seulement des individus isolés.
+
+Le cluster principal correspond à un profil de collaboration **standard** au sein d’EGC, tandis que les clusters de taille moyenne capturent des variantes de ce profil (par exemple des auteurs collaborant dans un sous‑ensemble plus restreint de la communauté ou autour de quelques co‑auteurs caractéristiques)
+
+
+
+## Évaluation interne : silhouette sur le train
+
+
+```{r}
+# Distance euclidienne dans l'espace ACP
+dist_train <- dist(acp_train_scores)
+
+# Calcul de la silhouette pour k-means
+sil_km <- silhouette(cluster_kmeans_train, dist_train)
+print("silhouette pour k-means")
+summary(sil_km)$avg.width
+```
+
+
+La silhouette moyenne d’environ **0,69** pour k‑means sur le jeu d’apprentissage indique une séparation globalement satisfaisante entre les 10 clusters : la plupart des auteurs sont plus proches de leur propre groupe que des groupes voisins, mais une partie non négligeable se trouve près des frontières entre clusters.
+
+Cette valeur, plus modérée, reflète le compromis entre une description plus fine des profils de collaboration (avec plusieurs sous‑groupes) et une légère baisse de la compacité et de la séparation par rapport à un petit nombre de clusters.
+
+
+
+
+
+## Application de k-means au jeu de test
+
+
+```{r}
+# Projection des auteurs de test sur les composantes de l'ACP d'apprentissage
+acp_test_scores <- predict(acp_train, newdata = X_test)[, 1:2]
+
+# Fonction pour affecter un point au centre le plus proche
+assign_cluster <- function(points, centers) {
+  apply(points, 1, function(p) {
+    dists <- apply(centers, 1, function(c) sum((p - c)^2))
+    which.min(dists)
+  })
+}
+
+# Attribution des clusters k-means pour le test
+cluster_kmeans_test <- assign_cluster(acp_test_scores, km_res$centers)
+table(cluster_kmeans_test)
+
+# Silhouette sur le jeu de test
+dist_test <- dist(acp_test_scores)
+sil_km_test <- silhouette(cluster_kmeans_test, dist_test)
+summary(sil_km_test)$avg.width
+
+```
+
+
+La répartition des clusters k‑means sur le jeu de test (un cluster principal et plusieurs clusters de taille moyenne ou faible) et une silhouette moyenne d’environ **0,67** montrent que la structure apprise sur l’échantillon d’apprentissage se généralise raisonnablement aux nouveaux auteurs.
+
+On retrouve un grand groupe d’auteurs au profil de collaboration dominant, accompagné de plusieurs sous‑groupes plus petits, ce qui confirme la présence de profils de collaboration récurrents au sein de la communauté EGC.
+
+
+# Clustering hiérarchique
+
+## Construction du dendrogramme
+
+```{r}
+# Distance euclidienne dans l'espace ACP (train)
+d_train <- dist(acp_train_scores)
+
+# Clustering hiérarchique (méthode de Ward)
+hclust_res <- hclust(d_train, method = "ward.D2")
+
+# Dendrogramme des auteurs du train
+plot(
+  hclust_res,
+  labels = FALSE,
+  main = "Dendrogramme des auteurs (jeu d'apprentissage)",
+  xlab = "",
+  sub = ""
+)
+
+# Ligne horizontale indicative pour la coupure (paramètre visuel)
+abline(h = 10, col = "red")
+
+```
+
+
+
+Le dendrogramme représente la structure hiérarchique des clusters : les auteurs similaires se rejoignent à des niveaux bas de l’arbre, tandis que des groupes plus éloignés se rejoignent plus haut.
+
+
+En choisissant une hauteur de coupure, on obtient un certain nombre de clusters.
+
+## Découpage en k clusters et silhouette
+
+```{r}
+# On choisit le même nombre de clusters k que pour k-means pour faciliter la comparaison
+clusters_hc_train <- cutree(hclust_res, k = k)
+table(clusters_hc_train)
+
+# Silhouette pour le clustering hiérarchique (train)
+sil_hc <- silhouette(clusters_hc_train, d_train)
+summary(sil_hc)$avg.width
+
+```
+
+
+Avec un découpage en **K=10**, le clustering hiérarchique produit un grand cluster principal et plusieurs clusters de taille intermédiaire (quelques dizaines d’auteurs), ainsi que quelques petits groupes.
+
+La silhouette moyenne d’environ **0,88** sur le train indique des clusters compacts et bien séparés, plus nets que ceux de k‑means pour le même nombre de groupes, ce qui suggère que la structure hiérarchique capte des sous‑communautés de collaboration particulièrement cohérentes.
+
+
+
+## Affectation des auteurs de test aux clusters hiérarchiques
+
+```{r}
+# Calcul des centroïdes hiérarchiques dans l'espace ACP (train)
+centroids_hc <- sapply(1:k, function(cl) {
+  colMeans(acp_train_scores[clusters_hc_train == cl, , drop = FALSE])
+})
+centroids_hc <- t(centroids_hc)  # matrice k x 2
+
+centroids_hc
+
+```
+
+
+```{r}
+# Attribution des auteurs de test aux clusters hiérarchiques
+clusters_hc_test <- assign_cluster(acp_test_scores, centroids_hc)
+table(clusters_hc_test)
+
+# Silhouette sur le test (hiérarchique)
+sil_hc_test <- silhouette(clusters_hc_test, dist_test)
+summary(sil_hc_test)$avg.width
+
+```
+
+
+Le découpage hiérarchique sur le test produit 7 clusters non équilibrés : le cluster 1 regroupe la quasi-totalité des profils “normaux”, tandis que le reste des clusters ne contiennent que peu des auteurs.
+
+
+## Discussion des résultats
+
+### Structure des clusters
+
+Les deux méthodes de clustering produisent une structure dominée par un noyau principal d’auteurs, mais l’augmentation à **K=10** met en évidence plusieurs sous‑communautés supplémentaires de taille intermédiaire, qui correspondent à des profils de collaboration récurrents au sein d’EGC.
+
+On observe ainsi un **profil EGC standard** très répandu, entouré de groupes plus spécialisés qui se distinguent par des patterns de co‑publication particuliers (par exemple, collaborations concentrées autour de certains co‑auteurs ou sous‑thématiques).
+
+
+### Silhouette et qualité de la partition
+
+Les indices de silhouette restent élevés, en particulier pour le clustering hiérarchique **(≈ 0,88)**, ce qui indique des clusters globalement compacts et bien séparés dans l’espace des composantes principales.
+
+La silhouette plus modérée de k‑means **(≈ 0,69)** reflète un compromis entre séparation des groupes et volonté de capturer des structures plus fines, avec certains auteurs situés à la frontière entre plusieurs sous‑communautés.
+
+# Conclusion
+
+La **communauté EGC** apparaît structurée autour d’un noyau d’auteurs au profil de collaboration très homogène, accompagné de quelques profils nettement atypiques. 
+
+Les résultats de k‑means et du clustering hiérarchique, cohérents entre eux et associés à des silhouettes très élevées, confirment une structure de collaboration claire, organisée autour d’un noyau central d’auteurs et de plusieurs sous‑communautés de taille variable, mises en évidence de manière complémentaire par k‑means et le clustering hiérarchique. 
+
+Ces premiers constats fournissent une base solide pour des analyses plus fines, notamment en intégrant les thématiques scientifiques et la dimension temporelle des collaborations.
+
+
+
+
+
+
